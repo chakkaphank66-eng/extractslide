@@ -6,3 +6,5 @@ scikit-image>=0.22.0
 pillow>=10.0.0
 img2pdf>=0.5.1
 numpy>=1.26.0
+yt-dlp[default]
+deno
