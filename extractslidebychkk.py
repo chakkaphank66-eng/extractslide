@@ -25,17 +25,37 @@ st.set_page_config(
 
 
 # -----------------------------------------------------------------------------
-# ฟังก์ชันช่วยเหลือ (จัดการไฟล์, เวลา, ภาพ รองรับพาธภาษาไทยบน Windows)
+# ฟังก์ชันจัดการไฟล์ พาธภาษาไทย และเวลา
 # -----------------------------------------------------------------------------
-def get_safe_work_dir() -> Path:
-    """สร้างโฟลเดอร์ชั่วคราวที่ปลอดภัยต่อพาธภาษาไทยบน Windows"""
-    session_id = uuid.uuid4().hex[:10]
-    temp_root = Path(tempfile.gettempdir())
+def is_ascii(text: str) -> bool:
     try:
-        str(temp_root).encode("ascii")
-        base_dir = temp_root / "yt2pdf_workspace" / session_id
+        text.encode("ascii")
+        return True
     except UnicodeEncodeError:
-        base_dir = Path.cwd() / "_yt2pdf_cache" / session_id
+        return False
+
+
+def get_safe_work_dir() -> Path:
+    """สร้างโฟลเดอร์พักไฟล์ที่เป็น ASCII ล้วน เพื่อให้ OpenCV บน Windows เปิดวิดีโอได้เสมอ"""
+    session_id = uuid.uuid4().hex[:10]
+    candidates = [
+        Path(tempfile.gettempdir()) / "yt2pdf_workspace",
+        Path.cwd() / "_yt2pdf_cache",
+    ]
+    if os.name == "nt":
+        drive = Path.cwd().drive or "C:"
+        candidates.append(Path(f"{drive}\\yt2pdf_temp"))
+
+    for root in candidates:
+        if is_ascii(str(root)):
+            try:
+                base_dir = root / session_id
+                base_dir.mkdir(parents=True, exist_ok=True)
+                return base_dir
+            except OSError:
+                continue
+
+    base_dir = Path(tempfile.gettempdir()) / "yt2pdf_workspace" / session_id
     base_dir.mkdir(parents=True, exist_ok=True)
     return base_dir
 
@@ -45,9 +65,17 @@ def cleanup_dir(path_str: str | None) -> None:
         shutil.rmtree(path_str, ignore_errors=True)
 
 
+def safe_unlink(path: Path | None) -> None:
+    if path and path.exists():
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def sanitize_filename(name: str, max_len: int = 80) -> str:
     cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "_", name).strip()
-    return (cleaned[:max_len].strip() or "study_sheet")
+    return cleaned[:max_len].strip() or "study_sheet"
 
 
 def parse_time_to_sec(text: str) -> float | None:
@@ -89,22 +117,38 @@ def load_bgr_image(path: Path) -> np.ndarray | None:
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
+def verify_video_readable(video_path: Path) -> bool:
+    """ทดสอบว่า OpenCV สามารถเปิดและอ่านเฟรมแรกของวิดีโอได้จริงหรือไม่"""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        return False
+    ret, frame = cap.read()
+    cap.release()
+    return bool(ret and frame is not None)
+
+
 # -----------------------------------------------------------------------------
-# ขั้นที่ 1: ดาวน์โหลดเฉพาะไฟล์ภาพความละเอียดสูงด้วย yt-dlp
+# ขั้นที่ 1: ดาวน์โหลดวิดีโอ MP4 (H.264) พร้อมระบบสลับไฟล์สำรองอัตโนมัติ
 # -----------------------------------------------------------------------------
-def download_youtube_video(
+def _run_ytdlp_download(
     url: str,
     work_dir: Path,
-    max_height: int,
+    fmt: str,
     progress_bar,
     status_box,
+    label: str,
+    cookie_path: Path | None = None,
 ) -> tuple[Path, str, float]:
+    for old_file in work_dir.glob("source_video.*"):
+        safe_unlink(old_file)
+
     last_update = [0.0]
 
     def progress_hook(d: dict) -> None:
         now = time.time()
         if d.get("status") == "downloading":
-            if now - last_update[0] < 0.3:
+            if now - last_update[0] < 0.25:
                 return
             last_update[0] = now
             downloaded = d.get("downloaded_bytes") or 0
@@ -115,25 +159,16 @@ def download_youtube_video(
                 ratio = min(1.0, downloaded / total)
                 progress_bar.progress(ratio)
                 status_box.info(
-                    f"กำลังดาวน์โหลดวิดีโอ... {ratio * 100:.1f}% "
+                    f"{label} {ratio * 100:.1f}% "
                     f"({downloaded / 1e6:.1f} / {total / 1e6:.1f} MB | {speed_mb:.1f} MB/s)"
                 )
             else:
                 status_box.info(
-                    f"กำลังดาวน์โหลดวิดีโอ... {downloaded / 1e6:.1f} MB ({speed_mb:.1f} MB/s)"
+                    f"{label} {downloaded / 1e6:.1f} MB ({speed_mb:.1f} MB/s)"
                 )
         elif d.get("status") == "finished":
             progress_bar.progress(1.0)
-            status_box.info("ดาวน์โหลดเสร็จสิ้น กำลังเตรียมสแกนหน้าจอ...")
-
-    # เลือก H.264 (avc1) ก่อนเพื่อให้ OpenCV ข้ามเฟรมได้เร็วและเสถียรที่สุด
-    fmt = (
-        f"bestvideo[height<={max_height}][vcodec^=avc1]/"
-        f"bestvideo[height<={max_height}][ext=mp4]/"
-        f"bestvideo[height<={max_height}]/"
-        f"best[height<={max_height}][ext=mp4]/"
-        f"best[height<={max_height}]/best"
-    )
+            status_box.info("ดาวน์โหลดเสร็จสิ้น กำลังตรวจสอบความสมบูรณ์ของไฟล์วิดีโอ...")
 
     ydl_opts = {
         "format": fmt,
@@ -145,15 +180,19 @@ def download_youtube_video(
         "fragment_retries": 5,
         "progress_hooks": [progress_hook],
     }
+    if cookie_path and cookie_path.exists():
+        ydl_opts["cookiefile"] = str(cookie_path)
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
+        if not info:
+            raise RuntimeError("ไม่สามารถดึงข้อมูลวิดีโอจากลิงก์นี้ได้")
         title = info.get("title") or "YouTube_Lecture"
         duration = float(info.get("duration") or 0.0)
 
     candidates = [
         p for p in work_dir.glob("source_video.*")
-        if p.suffix not in {".part", ".ytdl"}
+        if p.suffix.lower() not in {".part", ".ytdl", ".temp"}
     ]
     if not candidates:
         raise FileNotFoundError("ไม่พบไฟล์วิดีโอหลังจากดาวน์โหลด กรุณาตรวจสอบลิงก์อีกครั้ง")
@@ -161,8 +200,62 @@ def download_youtube_video(
     return candidates[0], title, duration
 
 
+def download_youtube_video(
+    url: str,
+    work_dir: Path,
+    max_height: int,
+    progress_bar,
+    status_box,
+    cookie_path: Path | None = None,
+) -> tuple[Path, str, float]:
+    fmt_primary = (
+        f"bestvideo[height<={max_height}][ext=mp4][vcodec^=avc1]/"
+        f"best[height<={max_height}][ext=mp4][vcodec^=avc1]/"
+        f"bestvideo[height<={max_height}][vcodec^=avc1]/"
+        f"bestvideo[height<={max_height}][ext=mp4][vcodec!^=av01]/"
+        f"best[height<={max_height}][ext=mp4]/"
+        f"best[ext=mp4]"
+    )
+
+    video_path, title, duration = _run_ytdlp_download(
+        url=url,
+        work_dir=work_dir,
+        fmt=fmt_primary,
+        progress_bar=progress_bar,
+        status_box=status_box,
+        label="กำลังดาวน์โหลดวิดีโอ (MP4)...",
+        cookie_path=cookie_path,
+    )
+
+    if verify_video_readable(video_path):
+        return video_path, title, duration
+
+    status_box.warning("ไฟล์วิดีโอรอบแรกไม่รองรับการสแกน กำลังสลับไปโหลดไฟล์ MP4 มาตรฐานให้อัตโนมัติ...")
+    progress_bar.progress(0.0)
+    safe_unlink(video_path)
+
+    fmt_fallback = "best[ext=mp4][vcodec^=avc1]/18/best[ext=mp4]/best"
+    video_path, title, duration = _run_ytdlp_download(
+        url=url,
+        work_dir=work_dir,
+        fmt=fmt_fallback,
+        progress_bar=progress_bar,
+        status_box=status_box,
+        label="กำลังดาวน์โหลดวิดีโอโหมดมาตรฐาน...",
+        cookie_path=cookie_path,
+    )
+
+    if not verify_video_readable(video_path):
+        raise RuntimeError(
+            f"ไม่สามารถเปิดอ่านไฟล์วิดีโอได้ ({video_path.name}) "
+            "แนะนำให้อัปเดต yt-dlp ด้วยคำสั่ง: python -m pip install -U yt-dlp"
+        )
+
+    return video_path, title, duration
+
+
 # -----------------------------------------------------------------------------
-# ขั้นที่ 2: สแกนข้ามเฟรมและคัดแยกหน้าจอที่ไม่ซ้ำ (รองรับคลิปยาว)
+# ขั้นที่ 2: สแกนข้ามเฟรมและคัดแยกหน้าจอที่ไม่ซ้ำ (รองรับคลิปยาวหลายชั่วโมง)
 # -----------------------------------------------------------------------------
 def to_small_gray(bgr: np.ndarray) -> np.ndarray:
     resized = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
@@ -226,11 +319,13 @@ def extract_unique_frames(
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        raise RuntimeError("ไม่สามารถเปิดไฟล์วิดีโอเพื่อสแกนได้")
+        raise RuntimeError(f"ไม่สามารถเปิดไฟล์วิดีโอเพื่อสแกนได้: {video_path}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-    duration = (total_frames / fps) if (total_frames > 0 and fps > 0) else fallback_duration
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 0 or fps > 120:
+        fps = 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    duration = (total_frames / fps) if total_frames > 0 else fallback_duration
     if duration <= 0:
         cap.release()
         raise RuntimeError("ไม่สามารถอ่านความยาวของวิดีโอได้")
@@ -243,7 +338,7 @@ def extract_unique_frames(
     total_span = max(1.0, scan_end - scan_start)
     dedup_threshold = min(0.96, similarity_threshold + 0.03)
 
-    items: list[dict] = []
+    slides: list[dict] = []
     reached_limit = False
 
     last_saved_small: np.ndarray | None = None
@@ -259,11 +354,20 @@ def extract_unique_frames(
 
     try:
         while t <= scan_end:
-            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            target_frame = int(t * fps)
+            if total_frames > 0 and target_frame >= total_frames:
+                break
+
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
             ret, frame = cap.read()
+
+            if not ret or frame is None:
+                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                ret, frame = cap.read()
+
             if not ret or frame is None:
                 fail_streak += 1
-                if fail_streak >= 5:
+                if fail_streak >= 8:
                     break
                 t += interval_sec
                 continue
@@ -274,7 +378,6 @@ def extract_unique_frames(
                 sharp = sharpness_score(small_gray)
 
                 if capture_mode == "smart":
-                    # โหมดเขียนสด / iPad / สไลด์มีอนิเมชัน: เก็บเฟรมสุดท้ายที่สมบูรณ์ก่อนเปลี่ยนหน้า
                     if candidate_bgr is None:
                         candidate_bgr = frame.copy()
                         candidate_small = small_gray
@@ -286,18 +389,18 @@ def extract_unique_frames(
                         drift_sim = float(ssim(scene_anchor_small, small_gray, data_range=255))
 
                         if step_sim < similarity_threshold:
-                            # เกิดการเปลี่ยนหน้าชัดเจน -> บันทึกเฟรมที่เขียนเสร็จแล้วก่อนหน้า
                             should_save = (
                                 last_saved_small is None
                                 or float(ssim(last_saved_small, candidate_small, data_range=255)) < dedup_threshold
                             )
                             if should_save:
-                                items.append(
-                                    save_extracted_item(frames_dir, thumbs_dir, len(items) + 1, candidate_bgr, candidate_time)
+                                slides.append(
+                                    save_extracted_item(
+                                        frames_dir, thumbs_dir, len(slides) + 1, candidate_bgr, candidate_time
+                                    )
                                 )
                                 last_saved_small = candidate_small
 
-                            # เริ่มหน้าใหม่
                             candidate_bgr = frame.copy()
                             candidate_small = small_gray
                             candidate_time = t
@@ -305,14 +408,15 @@ def extract_unique_frames(
                             scene_anchor_small = small_gray
 
                         elif drift_sim < max(0.50, similarity_threshold - 0.12) and step_sim >= 0.94:
-                            # กรณีเลื่อนหน้าจอลงทีละนิด (เช่น GoodNotes) จนเนื้อหาเปลี่ยนไปมากแล้วหยุดนิ่ง
                             should_save = (
                                 last_saved_small is None
                                 or float(ssim(last_saved_small, candidate_small, data_range=255)) < dedup_threshold
                             )
                             if should_save:
-                                items.append(
-                                    save_extracted_item(frames_dir, thumbs_dir, len(items) + 1, candidate_bgr, candidate_time)
+                                slides.append(
+                                    save_extracted_item(
+                                        frames_dir, thumbs_dir, len(slides) + 1, candidate_bgr, candidate_time
+                                    )
                                 )
                                 last_saved_small = candidate_small
                             scene_anchor_small = small_gray
@@ -321,28 +425,26 @@ def extract_unique_frames(
                             candidate_time = t
                             candidate_sharp = sharp
                         else:
-                            # ยังอยู่หน้าเดิม -> อัปเดตเป็นเฟรมล่าสุดที่คมชัดเพื่อเก็บข้อความที่เขียนเพิ่ม
                             if sharp >= candidate_sharp * 0.80:
                                 candidate_bgr = frame.copy()
                                 candidate_small = small_gray
                                 candidate_time = t
                                 candidate_sharp = sharp
                 else:
-                    # โหมดสไลด์เปลี่ยนหน้าชัดเจน
                     if last_saved_small is None:
-                        items.append(
-                            save_extracted_item(frames_dir, thumbs_dir, len(items) + 1, frame, t)
+                        slides.append(
+                            save_extracted_item(frames_dir, thumbs_dir, len(slides) + 1, frame, t)
                         )
                         last_saved_small = small_gray
                     else:
                         sim = float(ssim(last_saved_small, small_gray, data_range=255))
                         if sim < similarity_threshold:
-                            items.append(
-                                save_extracted_item(frames_dir, thumbs_dir, len(items) + 1, frame, t)
+                            slides.append(
+                                save_extracted_item(frames_dir, thumbs_dir, len(slides) + 1, frame, t)
                             )
                             last_saved_small = small_gray
 
-            if len(items) >= max_frames:
+            if len(slides) >= max_frames:
                 reached_limit = True
                 break
 
@@ -352,27 +454,26 @@ def extract_unique_frames(
                 ratio = min(1.0, (t - scan_start) / total_span)
                 progress_bar.progress(ratio)
                 status_box.info(
-                    f"กำลังสแกนคลิป {format_sec(t)} / {format_sec(scan_end)} | แคปได้แล้ว {len(items)} หน้า"
+                    f"กำลังสแกนคลิป {format_sec(t)} / {format_sec(scan_end)} | แคปได้แล้ว {len(slides)} หน้า"
                 )
 
             t += interval_sec
 
-        # บันทึกหน้าสุดท้ายของโหมดเขียนสด
         if capture_mode == "smart" and candidate_bgr is not None and not reached_limit:
             should_save = (
                 last_saved_small is None
                 or float(ssim(last_saved_small, candidate_small, data_range=255)) < dedup_threshold
             )
             if should_save:
-                items.append(
-                    save_extracted_item(frames_dir, thumbs_dir, len(items) + 1, candidate_bgr, candidate_time)
+                slides.append(
+                    save_extracted_item(frames_dir, thumbs_dir, len(slides) + 1, candidate_bgr, candidate_time)
                 )
 
     finally:
         cap.release()
 
     progress_bar.progress(1.0)
-    return items, reached_limit
+    return slides, reached_limit
 
 
 # -----------------------------------------------------------------------------
@@ -386,7 +487,6 @@ def enhance_bgr_image(
 ) -> np.ndarray:
     img = bgr.copy()
 
-    # 1. โหมดกลับพื้นหลังดำเป็นขาวด้วย LAB L-Channel (สีปากกาแดง/ฟ้า/เขียวไม่เพี้ยน)
     do_invert = False
     if invert_mode == "always":
         do_invert = True
@@ -400,7 +500,6 @@ def enhance_bgr_image(
         l_ch = cv2.bitwise_not(l_ch)
         img = cv2.cvtColor(cv2.merge([l_ch, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
 
-    # 2. เพิ่มความต่างสี (CLAHE) ให้ลายมือและตัวหนังสือเด้งชัดขึ้น
     if auto_contrast:
         lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
         l_ch, a_ch, b_ch = cv2.split(lab)
@@ -408,7 +507,6 @@ def enhance_bgr_image(
         l_ch = clahe.apply(l_ch)
         img = cv2.cvtColor(cv2.merge([l_ch, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
 
-    # 3. เพิ่มความคมตัวอักษรด้วย Unsharp Mask
     if sharpen:
         blurred = cv2.GaussianBlur(img, (0, 0), 1.4)
         img = cv2.addWeighted(img, 1.5, blurred, -0.5, 0)
@@ -422,7 +520,7 @@ def draw_timestamp_badge(bgr: np.ndarray, time_str: str) -> np.ndarray:
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = max(0.55, w / 1920.0 * 0.8)
     thickness = max(1, int(scale * 2))
-    (tw, th), baseline = cv2.getTextSize(time_str, font, scale, thickness)
+    (tw, th), _ = cv2.getTextSize(time_str, font, scale, thickness)
 
     pad_x, pad_y = 12, 8
     x2 = w - 16
@@ -447,7 +545,7 @@ def draw_timestamp_badge(bgr: np.ndarray, time_str: str) -> np.ndarray:
 
 
 # -----------------------------------------------------------------------------
-# ขั้นที่ 4: จัดหน้าและส่งออกเป็น PDF (ประหยัด RAM ทีละหน้า)
+# ขั้นที่ 4: จัดหน้าและส่งออกเป็น PDF พร้อมเก็บภาพหน้าที่ทำเสร็จแล้วไว้ตรวจเช็ก
 # -----------------------------------------------------------------------------
 def paste_fit_pil(canvas: Image.Image, img: Image.Image, box: tuple[int, int, int, int]) -> None:
     x1, y1, x2, y2 = box
@@ -463,7 +561,7 @@ def paste_fit_pil(canvas: Image.Image, img: Image.Image, box: tuple[int, int, in
 
 
 def build_pdf(
-    selected_items: list[dict],
+    selected_slides: list[dict],
     work_dir: Path,
     layout_mode: str,
     invert_mode: str,
@@ -471,14 +569,14 @@ def build_pdf(
     sharpen: bool,
     add_timestamp: bool,
     progress_bar,
-) -> bytes:
-    pdf_pages_dir = work_dir / "pdf_pages"
+) -> tuple[bytes, list[str]]:
+    pdf_pages_dir = work_dir / "finished_pages"
     if pdf_pages_dir.exists():
         shutil.rmtree(pdf_pages_dir, ignore_errors=True)
     pdf_pages_dir.mkdir(exist_ok=True)
 
     page_paths: list[str] = []
-    total = len(selected_items)
+    total = len(selected_slides)
 
     def get_processed_pil(item: dict) -> Image.Image:
         bgr = load_bgr_image(Path(item["full_path"]))
@@ -491,8 +589,7 @@ def build_pdf(
         return Image.fromarray(rgb)
 
     if layout_mode == "full":
-        # เต็มหน้าพอดีภาพ เหมาะอ่านบน iPad/แท็บเล็ต
-        for i, item in enumerate(selected_items):
+        for i, item in enumerate(selected_slides):
             pil_img = get_processed_pil(item)
             out_path = pdf_pages_dir / f"page_{i:04d}.jpg"
             pil_img.save(out_path, "JPEG", quality=92, optimize=True)
@@ -500,9 +597,8 @@ def build_pdf(
             progress_bar.progress((i + 1) / total)
 
     elif layout_mode == "a4_landscape_1":
-        # A4 แนวนอน 200 DPI (2339 x 1654)
         W, H, M = 2339, 1654, 70
-        for i, item in enumerate(selected_items):
+        for i, item in enumerate(selected_slides):
             pil_img = get_processed_pil(item)
             canvas = Image.new("RGB", (W, H), (255, 255, 255))
             paste_fit_pil(canvas, pil_img, (M, M, W - M, H - M))
@@ -512,7 +608,6 @@ def build_pdf(
             progress_bar.progress((i + 1) / total)
 
     elif layout_mode == "a4_portrait_2":
-        # A4 แนวตั้ง 200 DPI (1654 x 2339) 2 สไลด์ต่อหน้า
         W, H, M, GAP = 1654, 2339, 75, 60
         half_h = (H - 2 * M - GAP) // 2
         boxes = [
@@ -524,7 +619,7 @@ def build_pdf(
             canvas = Image.new("RGB", (W, H), (255, 255, 255))
             for slot in range(2):
                 if i + slot < total:
-                    pil_img = get_processed_pil(selected_items[i + slot])
+                    pil_img = get_processed_pil(selected_slides[i + slot])
                     paste_fit_pil(canvas, pil_img, boxes[slot])
                     progress_bar.progress(min(1.0, (i + slot + 1) / total))
             out_path = pdf_pages_dir / f"page_{page_idx:04d}.jpg"
@@ -533,10 +628,9 @@ def build_pdf(
             page_idx += 1
 
     elif layout_mode == "a4_portrait_notes":
-        # A4 แนวตั้ง (1 สไลด์ด้านบน + เส้นบรรทัดจดโน้ตด้านล่าง)
         W, H, M = 1654, 2339, 80
         slide_bottom = int(H * 0.48)
-        for i, item in enumerate(selected_items):
+        for i, item in enumerate(selected_slides):
             pil_img = get_processed_pil(item)
             canvas = Image.new("RGB", (W, H), (255, 255, 255))
             paste_fit_pil(canvas, pil_img, (M, M, W - M, slide_bottom))
@@ -553,21 +647,22 @@ def build_pdf(
             progress_bar.progress((i + 1) / total)
 
     pdf_bytes = img2pdf.convert(page_paths)
-    shutil.rmtree(pdf_pages_dir, ignore_errors=True)
-    return pdf_bytes
+    return pdf_bytes, page_paths
 
 
 # -----------------------------------------------------------------------------
-# ส่วนติดต่อผู้ใช้ (Streamlit UI)
+# ส่วนติดต่อผู้ใช้ (Streamlit UI) — ใช้ st.session_state["..."] ป้องกันชื่อชน
 # -----------------------------------------------------------------------------
 if "work_dir" not in st.session_state:
-    st.session_state.work_dir = None
-if "items" not in st.session_state:
-    st.session_state.items = []
+    st.session_state["work_dir"] = None
+if "extracted_slides" not in st.session_state:
+    st.session_state["extracted_slides"] = []
 if "video_title" not in st.session_state:
-    st.session_state.video_title = ""
+    st.session_state["video_title"] = ""
 if "pdf_bytes" not in st.session_state:
-    st.session_state.pdf_bytes = None
+    st.session_state["pdf_bytes"] = None
+if "finished_preview_paths" not in st.session_state:
+    st.session_state["finished_preview_paths"] = []
 
 st.title("📄 YouTube to Study Sheet PDF")
 st.caption("วางลิงก์คลิปติว YouTube ดึงหน้าสไลด์/กระดานคมชัด คัดรูปที่ไม่ต้องการออก แล้วส่งออกเป็นไฟล์ PDF ฟรี 100%")
@@ -628,13 +723,17 @@ with st.sidebar:
     with col_t2:
         end_time_str = st.text_input("จบ (เช่น 01:30:00)", value="")
 
+    with st.expander("🍪 cookies.txt (ใช้เฉพาะกรณีติดบล็อก Sign in)"):
+        cookie_file = st.file_uploader("อัปโหลด cookies.txt", type=["txt"])
+
     st.divider()
     if st.button("🗑️ ล้างข้อมูลทั้งหมด / เริ่มใหม่", use_container_width=True):
-        cleanup_dir(st.session_state.work_dir)
-        st.session_state.work_dir = None
-        st.session_state.items = []
-        st.session_state.video_title = ""
-        st.session_state.pdf_bytes = None
+        cleanup_dir(st.session_state["work_dir"])
+        st.session_state["work_dir"] = None
+        st.session_state["extracted_slides"] = []
+        st.session_state["video_title"] = ""
+        st.session_state["pdf_bytes"] = None
+        st.session_state["finished_preview_paths"] = []
         for k in list(st.session_state.keys()):
             if k.startswith("sel_"):
                 del st.session_state[k]
@@ -654,31 +753,41 @@ if start_btn:
     if not yt_url.strip():
         st.warning("กรุณาวางลิงก์ YouTube ก่อนครับ")
     else:
-        # ล้างงานเก่าก่อนเริ่มงานใหม่
-        cleanup_dir(st.session_state.work_dir)
+        cleanup_dir(st.session_state["work_dir"])
         for k in list(st.session_state.keys()):
             if k.startswith("sel_"):
                 del st.session_state[k]
-        st.session_state.items = []
-        st.session_state.pdf_bytes = None
+        st.session_state["extracted_slides"] = []
+        st.session_state["pdf_bytes"] = None
+        st.session_state["finished_preview_paths"] = []
 
         work_dir = get_safe_work_dir()
-        st.session_state.work_dir = str(work_dir)
+        st.session_state["work_dir"] = str(work_dir)
 
         progress_bar = st.progress(0.0)
         status_box = st.empty()
         video_path: Path | None = None
+        cookie_path: Path | None = None
 
         try:
             start_s = parse_time_to_sec(start_time_str)
             end_s = parse_time_to_sec(end_time_str)
 
+            if cookie_file is not None:
+                cookie_path = work_dir / "cookies.txt"
+                cookie_path.write_bytes(cookie_file.getvalue())
+
             video_path, title, duration = download_youtube_video(
-                yt_url.strip(), work_dir, max_height, progress_bar, status_box
+                url=yt_url.strip(),
+                work_dir=work_dir,
+                max_height=max_height,
+                progress_bar=progress_bar,
+                status_box=status_box,
+                cookie_path=cookie_path,
             )
 
             progress_bar.progress(0.0)
-            items, reached_limit = extract_unique_frames(
+            slides, reached_limit = extract_unique_frames(
                 video_path=video_path,
                 work_dir=work_dir,
                 fallback_duration=duration,
@@ -692,16 +801,15 @@ if start_btn:
                 status_box=status_box,
             )
 
-            # ลบไฟล์วิดีโอทันทีหลังสแกนเสร็จเพื่อประหยัดพื้นที่ดิสก์
-            if video_path and video_path.exists():
-                video_path.unlink(missing_ok=True)
+            safe_unlink(video_path)
+            safe_unlink(cookie_path)
 
-            st.session_state.video_title = title
-            st.session_state.items = items
-            for item in items:
-                st.session_state[f"sel_{item['id']}"] = True
+            st.session_state["video_title"] = title
+            st.session_state["extracted_slides"] = slides
+            for slide in slides:
+                st.session_state[f"sel_{slide['id']}"] = True
 
-            status_box.success(f"สแกนเสร็จสมบูรณ์! ดึงภาพได้ทั้งหมด {len(items)} หน้าจากคลิป: {title}")
+            status_box.success(f"สแกนเสร็จสมบูรณ์! ดึงภาพได้ทั้งหมด {len(slides)} หน้าจากคลิป: {title}")
             if reached_limit:
                 st.warning(
                     f"หยุดสแกนอัตโนมัติเนื่องจากครบเพดาน {max_frames} หน้า "
@@ -710,49 +818,52 @@ if start_btn:
 
         except yt_dlp.utils.DownloadError as e:
             cleanup_dir(str(work_dir))
-            st.session_state.work_dir = None
+            st.session_state["work_dir"] = None
             status_box.error(
-                "ดาวน์โหลดวิดีโอไม่สำเร็จ (อาจเป็นคลิปส่วนตัว/ติดจำกัดอายุ หรือต้องอัปเดต yt-dlp ด้วยคำสั่ง pip install -U yt-dlp)"
+                "ดาวน์โหลดวิดีโอไม่สำเร็จ (อาจเป็นคลิปส่วนตัว/ติดจำกัดอายุ หรือลองอัปเดตด้วยคำสั่ง python -m pip install -U yt-dlp)"
             )
             st.exception(e)
         except Exception as e:
-            if video_path and video_path.exists():
-                video_path.unlink(missing_ok=True)
+            safe_unlink(video_path)
+            safe_unlink(cookie_path)
             status_box.error(f"เกิดข้อผิดพลาด: {e}")
 
 
 # -----------------------------------------------------------------------------
-# ส่วนคัดกรองภาพ ปรับแต่ง และสร้างไฟล์ PDF
+# ส่วนที่ 1: แสดงภาพทั้งหมดที่สแกนได้ เพื่อให้คัดเลือกหน้าเอกสาร
 # -----------------------------------------------------------------------------
-if st.session_state.items:
-    items = st.session_state.items
-    selected_items = [it for it in items if st.session_state.get(f"sel_{it['id']}", True)]
+slides_list = st.session_state["extracted_slides"]
+if slides_list:
+    selected_slides = [
+        sl for sl in slides_list if st.session_state.get(f"sel_{sl['id']}", True)
+    ]
 
     st.divider()
-    st.subheader(f"🖼️ คัดเลือกหน้าเอกสาร ({len(selected_items)} / {len(items)} หน้าที่เลือก)")
+    st.subheader(f"🖼️ 1. ตรวจเช็กและคัดเลือกสไลด์ ({len(selected_slides)} / {len(slides_list)} หน้าที่เลือก)")
+    st.caption("ติ๊กถูกออกสำหรับหน้าที่ไม่ต้องการ (เช่น หน้าพูดคุย หรือรูปซ้ำ)")
 
-    # ปุ่มเลือกทั้งหมด / ยกเลิกทั้งหมด
     ctrl1, ctrl2, ctrl3 = st.columns([1, 1, 3])
     with ctrl1:
         if st.button("✅ เลือกทั้งหมด", use_container_width=True):
-            for it in items:
-                st.session_state[f"sel_{it['id']}"] = True
-            st.session_state.pdf_bytes = None
+            for sl in slides_list:
+                st.session_state[f"sel_{sl['id']}"] = True
+            st.session_state["pdf_bytes"] = None
+            st.session_state["finished_preview_paths"] = []
             st.rerun()
     with ctrl2:
         if st.button("⬜ ยกเลิกทั้งหมด", use_container_width=True):
-            for it in items:
-                st.session_state[f"sel_{it['id']}"] = False
-            st.session_state.pdf_bytes = None
+            for sl in slides_list:
+                st.session_state[f"sel_{sl['id']}"] = False
+            st.session_state["pdf_bytes"] = None
+            st.session_state["finished_preview_paths"] = []
             st.rerun()
 
-    # ระบบแบ่งหน้า (Pagination) เพื่อให้เบราว์เซอร์ลื่นแม้คลิปยาวมีเป็นร้อยหน้า
     per_page = 24
-    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    total_pages = max(1, (len(slides_list) + per_page - 1) // per_page)
     with ctrl3:
         if total_pages > 1:
             current_page = st.number_input(
-                f"หน้าที่แสดง (ทั้งหมด {total_pages} หน้า)",
+                f"ชุดหน้าที่แสดง (ทั้งหมด {total_pages} ชุด)",
                 min_value=1,
                 max_value=total_pages,
                 value=1,
@@ -762,24 +873,25 @@ if st.session_state.items:
             current_page = 1
 
     start_idx = (current_page - 1) * per_page
-    page_items = items[start_idx : start_idx + per_page]
+    page_slides = slides_list[start_idx : start_idx + per_page]
 
-    # แสดงตารางภาพ 4 คอลัมน์
     cols = st.columns(4)
-    for idx, item in enumerate(page_items):
+    for idx, slide in enumerate(page_slides):
         with cols[idx % 4]:
-            st.image(item["thumb_path"], use_container_width=True)
-            chk_key = f"sel_{item['id']}"
+            st.image(slide["thumb_path"], use_container_width=True)
+            chk_key = f"sel_{slide['id']}"
             if chk_key not in st.session_state:
                 st.session_state[chk_key] = True
             st.checkbox(
-                f"หน้า {start_idx + idx + 1} ({item['time_str']})",
+                f"สไลด์ที่ {start_idx + idx + 1} ({slide['time_str']})",
                 key=chk_key,
             )
 
-    # --- ตั้งค่าปรับแต่งภาพและส่งออก PDF ---
+    # -------------------------------------------------------------------------
+    # ส่วนที่ 2: ตั้งค่าความคมชัดและจัดหน้า PDF
+    # -------------------------------------------------------------------------
     st.divider()
-    st.subheader("📑 ตั้งค่าความคมชัดและจัดหน้า PDF")
+    st.subheader("📑 2. ตั้งค่าความคมชัดและจัดหน้า PDF")
 
     opt1, opt2 = st.columns(2)
     with opt1:
@@ -822,10 +934,17 @@ if st.session_state.items:
         sharpen = st.checkbox("เร่งความคมขอบตัวอักษร (Unsharp Mask)", value=True)
         add_timestamp = st.checkbox("แปะเวลาคลิป (Timestamp) มุมขวาล่างทุกหน้า", value=True)
 
-    # ดูตัวอย่างภาพหลังปรับแต่งก่อนสั่งรวมไฟล์
-    if selected_items:
-        with st.expander("🔍 ดูตัวอย่างภาพก่อน–หลังปรับความคมชัด (หน้าแรกที่เลือก)", expanded=False):
-            sample_item = selected_items[0]
+    # พรีวิวเปรียบเทียบก่อน-หลังปรับภาพ (เลือกดูสไลด์ไหนก็ได้)
+    if selected_slides:
+        with st.expander("🔍 ดูตัวอย่างภาพก่อน–หลังปรับความคมชัด (เลือกดูได้ทุกสไลด์)", expanded=True):
+            sample_idx = st.slider(
+                "เลือกสไลด์ที่ต้องการดูตัวอย่าง",
+                min_value=1,
+                max_value=len(selected_slides),
+                value=1,
+                step=1,
+            )
+            sample_item = selected_slides[sample_idx - 1]
             raw_bgr = load_bgr_image(Path(sample_item["full_path"]))
             if raw_bgr is not None:
                 enh_bgr = enhance_bgr_image(raw_bgr, invert_mode, auto_contrast, sharpen)
@@ -833,24 +952,23 @@ if st.session_state.items:
                     enh_bgr = draw_timestamp_badge(enh_bgr, sample_item["time_str"])
                 p1, p2 = st.columns(2)
                 with p1:
-                    st.caption("ต้นฉบับจากคลิป")
+                    st.caption(f"ต้นฉบับจากคลิป (เวลา {sample_item['time_str']})")
                     st.image(cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
                 with p2:
-                    st.caption("หลังปรับแต่ง (ที่จะลง PDF)")
+                    st.caption("หลังปรับแต่งความคมชัด")
                     st.image(cv2.cvtColor(enh_bgr, cv2.COLOR_BGR2RGB), use_container_width=True)
 
-    # ปุ่มสร้าง PDF
     if st.button(
-        f"⚡ สร้างไฟล์ PDF ({len(selected_items)} หน้า)",
+        f"⚡ สร้างเอกสาร PDF ({len(selected_slides)} สไลด์ที่เลือก)",
         type="primary",
         use_container_width=True,
-        disabled=(len(selected_items) == 0),
+        disabled=(len(selected_slides) == 0),
     ):
         pdf_prog = st.progress(0.0)
         with st.spinner("กำลังปรับความคมชัดและจัดหน้า PDF..."):
-            pdf_bytes = build_pdf(
-                selected_items=selected_items,
-                work_dir=Path(st.session_state.work_dir),
+            pdf_bytes, finished_paths = build_pdf(
+                selected_slides=selected_slides,
+                work_dir=Path(st.session_state["work_dir"]),
                 layout_mode=layout_mode,
                 invert_mode=invert_mode,
                 auto_contrast=auto_contrast,
@@ -858,16 +976,48 @@ if st.session_state.items:
                 add_timestamp=add_timestamp,
                 progress_bar=pdf_prog,
             )
-            st.session_state.pdf_bytes = pdf_bytes
-        st.success("สร้างไฟล์ PDF เรียบร้อยแล้ว!")
+            st.session_state["pdf_bytes"] = pdf_bytes
+            st.session_state["finished_preview_paths"] = finished_paths
+        st.success(f"สร้างไฟล์ PDF เสร็จสมบูรณ์! (ทั้งหมด {len(finished_paths)} หน้ากระดาษ)")
 
-    if st.session_state.pdf_bytes:
-        safe_name = sanitize_filename(st.session_state.video_title) + ".pdf"
+    # -------------------------------------------------------------------------
+    # ส่วนที่ 3: แสดงหน้าที่จัดทำเสร็จแล้วให้ตรวจเช็ก + ปุ่มดาวน์โหลด PDF
+    # -------------------------------------------------------------------------
+    finished_paths = st.session_state["finished_preview_paths"]
+    if st.session_state["pdf_bytes"] and finished_paths:
+        st.divider()
+        st.subheader(f"✅ 3. ตรวจเช็กหน้าที่ทำเสร็จแล้ว ({len(finished_paths)} หน้าพร้อมลง PDF)")
+        st.caption("ภาพด้านล่างคือหน้าตาจริงของเอกสาร PDF หลังจัดหน้าและปรับความคมชัดแล้ว หากต้องการแก้ไขให้ปรับตั้งค่าด้านบนแล้วกดสร้างใหม่")
+
+        safe_name = sanitize_filename(st.session_state["video_title"]) + ".pdf"
         st.download_button(
-            label=f"⬇️ ดาวน์โหลดไฟล์ {safe_name}",
-            data=st.session_state.pdf_bytes,
+            label=f"⬇️ ดาวน์โหลดไฟล์ {safe_name} ({len(finished_paths)} หน้า)",
+            data=st.session_state["pdf_bytes"],
             file_name=safe_name,
             mime="application/pdf",
             type="primary",
             use_container_width=True,
         )
+
+        # แสดงหน้าที่ทำเสร็จแล้วทีละชุด (12 หน้า/ชุด เพื่อให้อ่านตัวหนังสือชัดเจน)
+        fin_per_page = 12
+        fin_total_sets = max(1, (len(finished_paths) + fin_per_page - 1) // fin_per_page)
+        if fin_total_sets > 1:
+            fin_set = st.number_input(
+                f"เลือกชุดหน้าเอกสารที่ต้องการตรวจเช็ก (ทั้งหมด {fin_total_sets} ชุด)",
+                min_value=1,
+                max_value=fin_total_sets,
+                value=1,
+                step=1,
+            )
+        else:
+            fin_set = 1
+
+        fin_start = (fin_set - 1) * fin_per_page
+        fin_slice = finished_paths[fin_start : fin_start + fin_per_page]
+
+        fin_cols = st.columns(3)
+        for idx, p_str in enumerate(fin_slice):
+            if os.path.exists(p_str):
+                with fin_cols[idx % 3]:
+                    st.image(p_str, caption=f"หน้าที่ {fin_start + idx + 1} / {len(finished_paths)}", use_container_width=True)
