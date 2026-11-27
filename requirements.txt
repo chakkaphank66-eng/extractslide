@@ -1,5 +1,6 @@
 streamlit>=1.38.0
-yt-dlp>=2025.1.0
+yt-dlp[default]
+curl_cffi
 opencv-python-headless>=4.9.0
 scikit-image>=0.22.0
 pillow>=10.0.0
