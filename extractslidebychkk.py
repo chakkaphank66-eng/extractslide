@@ -36,7 +36,7 @@ def is_ascii(text: str) -> bool:
 
 
 def get_safe_work_dir() -> Path:
-    """สร้างโฟลเดอร์พักไฟล์ที่เป็น ASCII ล้วน เพื่อให้ OpenCV บน Windows เปิดวิดีโอได้เสมอ"""
+    """สร้างโฟลเดอร์พักไฟล์ที่เป็น ASCII ล้วน เพื่อให้ OpenCV เปิดวิดีโอได้เสมอ"""
     session_id = uuid.uuid4().hex[:10]
     candidates = [
         Path(tempfile.gettempdir()) / "yt2pdf_workspace",
@@ -129,7 +129,7 @@ def verify_video_readable(video_path: Path) -> bool:
 
 
 # -----------------------------------------------------------------------------
-# ขั้นที่ 1: ดาวน์โหลดวิดีโอ MP4 (H.264) พร้อมระบบสลับไฟล์สำรองอัตโนมัติ
+# ขั้นที่ 1: ดาวน์โหลดวิดีโอ MP4 (H.264) พร้อมระบบสลับโหมดแก้ 403 อัตโนมัติ
 # -----------------------------------------------------------------------------
 def _run_ytdlp_download(
     url: str,
@@ -139,6 +139,7 @@ def _run_ytdlp_download(
     status_box,
     label: str,
     cookie_path: Path | None = None,
+    player_clients: list[str] | None = None,
 ) -> tuple[Path, str, float]:
     for old_file in work_dir.glob("source_video.*"):
         safe_unlink(old_file)
@@ -170,7 +171,7 @@ def _run_ytdlp_download(
             progress_bar.progress(1.0)
             status_box.info("ดาวน์โหลดเสร็จสิ้น กำลังตรวจสอบความสมบูรณ์ของไฟล์วิดีโอ...")
 
-    ydl_opts = {
+    ydl_opts: dict = {
         "format": fmt,
         "outtmpl": str(work_dir / "source_video.%(ext)s"),
         "noplaylist": True,
@@ -178,8 +179,25 @@ def _run_ytdlp_download(
         "no_warnings": True,
         "retries": 5,
         "fragment_retries": 5,
+        "geo_bypass": True,
+        "source_address": "0.0.0.0",  # บังคับ IPv4 ลดโอกาสโดน YouTube บล็อก 403 บนเซิร์ฟเวอร์คลาวด์
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        },
         "progress_hooks": [progress_hook],
     }
+
+    if player_clients:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": player_clients,
+            }
+        }
+
     if cookie_path and cookie_path.exists():
         ydl_opts["cookiefile"] = str(cookie_path)
 
@@ -191,7 +209,8 @@ def _run_ytdlp_download(
         duration = float(info.get("duration") or 0.0)
 
     candidates = [
-        p for p in work_dir.glob("source_video.*")
+        p
+        for p in work_dir.glob("source_video.*")
         if p.suffix.lower() not in {".part", ".ytdl", ".temp"}
     ]
     if not candidates:
@@ -216,16 +235,53 @@ def download_youtube_video(
         f"best[height<={max_height}][ext=mp4]/"
         f"best[ext=mp4]"
     )
+    fmt_fallback = "best[ext=mp4][vcodec^=avc1]/18/best[ext=mp4]/best"
 
-    video_path, title, duration = _run_ytdlp_download(
-        url=url,
-        work_dir=work_dir,
-        fmt=fmt_primary,
-        progress_bar=progress_bar,
-        status_box=status_box,
-        label="กำลังดาวน์โหลดวิดีโอ (MP4)...",
-        cookie_path=cookie_path,
-    )
+    # เลือกลำดับไคลเอนต์ที่เข้ากันได้ดีกับกรณีมี/ไม่มี cookies.txt
+    if cookie_path and cookie_path.exists():
+        profiles = [
+            ("กำลังดาวน์โหลดวิดีโอ (TV/Web + Cookies)...", ["tv", "web"]),
+            ("กำลังลองโหมดสำรอง (MWeb + Cookies)...", ["mweb", "web"]),
+            ("กำลังลองโหมดมาตรฐาน...", None),
+        ]
+    else:
+        profiles = [
+            ("กำลังดาวน์โหลดวิดีโอ (TV/Android)...", ["tv", "android", "web"]),
+            ("กำลังลองโหมดสำรอง (MWeb/iOS)...", ["mweb", "ios"]),
+            ("กำลังลองโหมดมาตรฐาน...", None),
+        ]
+
+    last_error: Exception | None = None
+    video_path: Path | None = None
+    title = "YouTube_Lecture"
+    duration = 0.0
+    working_clients: list[str] | None = None
+
+    for idx, (label, clients) in enumerate(profiles):
+        try:
+            if idx > 0:
+                progress_bar.progress(0.0)
+                status_box.warning(f"โหมดก่อนหน้าติดบล็อก YouTube {label}")
+            video_path, title, duration = _run_ytdlp_download(
+                url=url,
+                work_dir=work_dir,
+                fmt=fmt_primary,
+                progress_bar=progress_bar,
+                status_box=status_box,
+                label=label,
+                cookie_path=cookie_path,
+                player_clients=clients,
+            )
+            working_clients = clients
+            break
+        except yt_dlp.utils.DownloadError as e:
+            last_error = e
+            continue
+
+    if video_path is None:
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("ไม่สามารถดาวน์โหลดวิดีโอจากลิงก์นี้ได้")
 
     if verify_video_readable(video_path):
         return video_path, title, duration
@@ -234,7 +290,6 @@ def download_youtube_video(
     progress_bar.progress(0.0)
     safe_unlink(video_path)
 
-    fmt_fallback = "best[ext=mp4][vcodec^=avc1]/18/best[ext=mp4]/best"
     video_path, title, duration = _run_ytdlp_download(
         url=url,
         work_dir=work_dir,
@@ -243,12 +298,13 @@ def download_youtube_video(
         status_box=status_box,
         label="กำลังดาวน์โหลดวิดีโอโหมดมาตรฐาน...",
         cookie_path=cookie_path,
+        player_clients=working_clients,
     )
 
     if not verify_video_readable(video_path):
         raise RuntimeError(
             f"ไม่สามารถเปิดอ่านไฟล์วิดีโอได้ ({video_path.name}) "
-            "แนะนำให้อัปเดต yt-dlp ด้วยคำสั่ง: python -m pip install -U yt-dlp"
+            "กรุณาลองใหม่อีกครั้งหรือปรับความละเอียดเป็น 720p"
         )
 
     return video_path, title, duration
@@ -673,9 +729,9 @@ with st.sidebar:
 
     max_height = st.selectbox(
         "ความละเอียดวิดีโอสูงสุด",
-        options=[1080, 720],
+        options=[720, 1080],
         index=0,
-        help="1080p ให้ภาพตัวหนังสือคมชัดที่สุด หากเน็ตช้าหรือคลิปยาวมากปรับเป็น 720p ได้",
+        help="แนะนำ 720p สำหรับใช้งานผ่านเว็บ Streamlit Cloud เพื่อความไวและไม่กิน RAM เกินกำหนด (รันในคอมเลือก 1080p ได้เต็มที่)",
     )
 
     capture_mode_label = st.radio(
@@ -723,7 +779,7 @@ with st.sidebar:
     with col_t2:
         end_time_str = st.text_input("จบ (เช่น 01:30:00)", value="")
 
-    with st.expander("🍪 cookies.txt (ใช้เฉพาะกรณีติดบล็อก Sign in)"):
+    with st.expander("🍪 cookies.txt (แนะนำสำหรับใช้งานบนเว็บ)"):
         cookie_file = st.file_uploader("อัปโหลด cookies.txt", type=["txt"])
 
     st.divider()
@@ -820,7 +876,8 @@ if start_btn:
             cleanup_dir(str(work_dir))
             st.session_state["work_dir"] = None
             status_box.error(
-                "ดาวน์โหลดวิดีโอไม่สำเร็จ (อาจเป็นคลิปส่วนตัว/ติดจำกัดอายุ หรือลองอัปเดตด้วยคำสั่ง python -m pip install -U yt-dlp)"
+                "ดาวน์โหลดวิดีโอไม่สำเร็จ (YouTube บล็อก IP เซิร์ฟเวอร์ หรือคลิปติดจำกัดสิทธิ์ "
+                "แนะนำให้อัปโหลดไฟล์ cookies.txt สดใหม่ที่แถบด้านซ้ายแล้วลองอีกครั้ง)"
             )
             st.exception(e)
         except Exception as e:
@@ -999,7 +1056,6 @@ if slides_list:
             use_container_width=True,
         )
 
-        # แสดงหน้าที่ทำเสร็จแล้วทีละชุด (12 หน้า/ชุด เพื่อให้อ่านตัวหนังสือชัดเจน)
         fin_per_page = 12
         fin_total_sets = max(1, (len(finished_paths) + fin_per_page - 1) // fin_per_page)
         if fin_total_sets > 1:
@@ -1020,4 +1076,8 @@ if slides_list:
         for idx, p_str in enumerate(fin_slice):
             if os.path.exists(p_str):
                 with fin_cols[idx % 3]:
-                    st.image(p_str, caption=f"หน้าที่ {fin_start + idx + 1} / {len(finished_paths)}", use_container_width=True)
+                    st.image(
+                        p_str,
+                        caption=f"หน้าที่ {fin_start + idx + 1} / {len(finished_paths)}",
+                        use_container_width=True,
+                    )
